@@ -1,0 +1,1582 @@
+from OpenGL.GL import *
+from OpenGL.GLUT import *
+from OpenGL.GLU import *
+
+import math
+import random
+import time
+
+# TUNING KNOBS (gameplay + world scale)
+TILE = 60
+WALL_HEIGHT = 120
+
+# Player feel
+PLAYER_RADIUS = 12
+PLAYER_EYE_Z = 25
+
+# Shooting feel
+BULLET_RADIUS = 6
+BULLET_SPEED = 18
+
+# Turret tuning
+TURRET_BULLET_SPEED = 3
+TURRET_RANGE = 700
+TURRET_COOLDOWN = 5120  
+
+# Ghost tuning
+GHOST_DAMAGE = 50
+GHOST_RANGE = 20
+GHOST_CONTACT_RADIUS = 14
+GHOST_DETECTION_RANGE = 600
+GHOST_ATTACK_COOLDOWN = 120 
+GHOST_PATROL_SPEED = 40.0
+GHOST_CHASE_SPEED = 60.0
+GHOST_PATROL_RANGE = 100
+GHOST_PATROL_TIME = 3.0
+
+# Camera / input feel
+MOUSE_SENSITIVITY = 0.1  
+screen_width = 1920
+screen_height = 1080
+
+
+# NEW ENEMIES 
+CRAWLER_DAMAGE = 20
+CRAWLER_CONTACT_RADIUS = 12
+CRAWLER_DETECTION_RANGE = 520
+CRAWLER_ATTACK_COOLDOWN = 60
+CRAWLER_CHASE_SPEED = 90.0
+CRAWLER_HP = 20
+
+SPITTER_DAMAGE = 8
+SPITTER_RANGE = 600
+SPITTER_BULLET_SPEED = 2.4
+SPITTER_COOLDOWN = 2400
+SPITTER_HP = 35
+SPITTER_WANDER_SPEED = 35.0
+SPITTER_WANDER_TIME = 2.5
+
+
+# Level configs: “content knobs” per level
+LEVELS = {
+    1: {"rows": 11, "cols": 11, "ghosts": 0, "turrets": 3, "maze_complexity": 0.3, "crawlers": 2, "spitters": 0},
+    2: {"rows": 15, "cols": 15, "ghosts": 4, "turrets": 0, "maze_complexity": 0.5, "crawlers": 2, "spitters": 2},
+    3: {"rows": 19, "cols": 19, "ghosts": 6, "turrets": 5, "maze_complexity": 0.7, "crawlers": 4, "spitters": 3}
+}
+
+
+# NIGHT MODE 
+night_mode = False
+
+NIGHT_TURRET_HP_MULT = 2.0
+NIGHT_GHOST_HP_MULT = 2.0
+NIGHT_CRAWLER_HP_MULT = 2.0
+NIGHT_SPITTER_HP_MULT = 2.0
+
+MIN_MODE_DURATION = 6.0
+MAX_MODE_DURATION = 14.0
+next_mode_switch_time = 0.0
+
+
+# CAMERA MODE (NEW) 
+third_person = False  
+
+# TPS knobs (camera tuning)
+TPS_CAMERA_DIST = 180.0
+TPS_CAMERA_HEIGHT = 95.0
+TPS_SHOULDER_OFFSET = 18.0
+TPS_CAMERA_PADDING = 8.0
+TPS_MIN_CAMERA_T = 0.08 
+
+
+
+# GAME STATE (globals)
+current_level = 1
+
+# Player state
+player_x = 0.0
+player_y = 0.0
+player_z = PLAYER_EYE_Z
+player_health = 100
+player_max_health = 100
+
+has_keycard = False
+game_won = False
+game_over = False
+
+score = 0
+ammo = 30
+max_ammo = 30
+yaw = 0.0
+pitch = 0.0
+yaw_velocity = 0.0
+pitch_velocity = 0.0
+
+LOOK_ACCEL = 900.0
+LOOK_MAX_SPEED = 720.0
+LOOK_DAMPING = 8.0
+keys_pressed = set()
+special_keys_pressed = set()
+
+
+bullets = []
+turrets = []
+ghosts = []
+walls_bbox = []
+
+crawlers = []
+spitters = []
+
+# Items
+keycard_pos = [0.0, 0.0, 0.0]
+keycard_angle = 0.0
+keycard_collected = False
+
+exit_pos = [0.0, 0.0]
+health_packs = []
+ammo_packs = []
+
+# Maze data
+maze = []
+maze_rows = 11
+maze_cols = 11
+
+# Timing + frame-ish counters
+frame_count = 0
+game_time = 0.0  # seconds since reset
+last_time = time.time()
+delta_time = 0.016  # default fallback
+
+# Small helpers
+def schedule_next_mode_switch():
+   
+    global next_mode_switch_time
+    delay = random.uniform(MIN_MODE_DURATION, MAX_MODE_DURATION)
+    next_mode_switch_time = game_time + delay
+
+def gl_depth(enable=True):
+   
+    if enable:
+        glEnable(GL_DEPTH_TEST)
+        glDepthFunc(GL_LESS)
+    else:
+        glDisable(GL_DEPTH_TEST)
+
+
+def deg_to_rad(a):
+    return a * math.pi / 180.0
+
+
+def clamp(v, a, b):
+    return max(a, min(b, v))
+
+
+def distance(x1, y1, x2, y2):
+    # 2D distance on floor plane
+    return math.sqrt((x1-x2)**2 + (y1-y2)**2)
+
+
+def pos_for_tile(i, j):
+    
+    x = -(maze_cols * TILE) / 2.0 + j * TILE + TILE/2.0
+    y = -(maze_rows * TILE) / 2.0 + (maze_rows - 1 - i) * TILE + TILE/2.0
+    return x, y
+
+
+def random_open_position(min_distance_from_player=150, max_attempts=200):
+    
+    attempts = 0
+    while attempts < max_attempts:
+        i = random.randint(1, maze_rows - 2)
+        j = random.randint(1, maze_cols - 2)
+        if maze[i][j] == 0:
+            x, y = pos_for_tile(i, j)
+            if distance(x, y, player_x, player_y) > min_distance_from_player:
+                return x, y
+        attempts += 1
+    return None
+def generate_maze(rows, cols, complexity):
+   
+    global maze, maze_rows, maze_cols
+    maze_rows = rows
+    maze_cols = cols
+
+    # start fully walled
+    maze = [[1 for _ in range(cols)] for _ in range(rows)]
+
+    def carve_path(x, y):
+        # mark cell as open
+        maze[y][x] = 0
+        directions = [(0, -2), (2, 0), (0, 2), (-2, 0)]
+        random.shuffle(directions)
+
+        for dx, dy in directions:
+            new_x, new_y = x + dx, y + dy
+            if (0 < new_x < cols-1 and 0 < new_y < rows-1 and maze[new_y][new_x] == 1):
+                # carve intermediate wall
+                maze[y + dy//2][x + dx//2] = 0
+                maze[new_y][new_x] = 0
+                carve_path(new_x, new_y)
+
+    carve_path(1, 1)
+    maze[1][1] = 0
+    maze[rows-2][cols-2] = 0
+    if complexity > 0:
+        for _ in range(int(rows * cols * complexity)):
+            x = random.randint(1, cols-2)
+            y = random.randint(1, rows-2)
+
+            if maze[y][x] == 1:
+                neighbors = 0
+                for dx, dy in [(0, 1), (1, 0), (0, -1), (-1, 0)]:
+                    if 0 <= x+dx < cols and 0 <= y+dy < rows and maze[y+dy][x+dx] == 0:
+                        neighbors += 1
+                if neighbors >= 2:
+                    maze[y][x] = 0
+
+
+def build_world():
+  
+    global walls_bbox, turrets, ghosts, crawlers, spitters
+    global keycard_pos, exit_pos, health_packs, ammo_packs
+
+    walls_bbox = []
+    turrets = []
+    ghosts = []
+    crawlers = []
+    spitters = []
+    health_packs = []
+    ammo_packs = []
+
+    level_config = LEVELS[current_level]
+
+    # build wall for collision + rendering
+    for i in range(maze_rows):
+        for j in range(maze_cols):
+            if maze[i][j] == 1:
+                x, y = pos_for_tile(i, j)
+                half = TILE / 2.0
+                walls_bbox.append((x-half, x+half, y-half, y+half, WALL_HEIGHT))
+
+    # turrets
+    if level_config["turrets"] > 0:
+        placed = 0
+        attempts = 0
+        while placed < level_config["turrets"] and attempts < 100:
+            i = random.randint(1, maze_rows-2)
+            j = random.randint(1, maze_cols-2)
+            if maze[i][j] == 0:
+                x, y = pos_for_tile(i, j)
+                if distance(x, y, 0, 0) > 120:
+                    base_hp = 50
+                    if night_mode:
+                        base_hp = int(base_hp * NIGHT_TURRET_HP_MULT)
+
+                    turrets.append({
+                        'x': x, 'y': y, 'z': WALL_HEIGHT/2.0,
+                        'alive': True,
+                        'cooldown': random.uniform(0, 0.67),
+                        'health': base_hp
+                    })
+                    placed += 1
+            attempts += 1
+
+    # ghosts
+    if level_config["ghosts"] > 0:
+        placed = 0
+        attempts = 0
+        while placed < level_config["ghosts"] and attempts < 100:
+            i = random.randint(1, maze_rows-2)
+            j = random.randint(1, maze_cols-2)
+            if maze[i][j] == 0:
+                x, y = pos_for_tile(i, j)
+                if distance(x, y, 0, 0) > 150:
+                    base_hp = 30
+                    if night_mode:
+                        base_hp = int(base_hp * NIGHT_GHOST_HP_MULT)
+
+                    ghosts.append({
+                        'x': x, 'y': y, 'z': PLAYER_EYE_Z * 0.7,
+                        'alive': True,
+                        'target_x': x, 'target_y': y,
+                        'last_attack': 0.0,
+                        'health': base_hp,
+                        'spawn_x': x, 'spawn_y': y,
+                        'patrol_target_x': x, 'patrol_target_y': y,
+                        'patrol_timer': 0.0,
+                        'patrol_direction': random.uniform(0, 2 * math.pi)
+                    })
+                    placed += 1
+            attempts += 1
+
+    # crawlers
+    if level_config.get("crawlers", 0) > 0:
+        placed = 0
+        attempts = 0
+        while placed < level_config["crawlers"] and attempts < 120:
+            i = random.randint(1, maze_rows-2)
+            j = random.randint(1, maze_cols-2)
+            if maze[i][j] == 0:
+                x, y = pos_for_tile(i, j)
+                if distance(x, y, 0, 0) > 140:
+                    base_hp = CRAWLER_HP
+                    if night_mode:
+                        base_hp = int(base_hp * NIGHT_CRAWLER_HP_MULT)
+
+                    crawlers.append({
+                        'x': x, 'y': y, 'z': 10.0,
+                        'alive': True,
+                        'last_attack': 0.0,
+                        'health': base_hp
+                    })
+                    placed += 1
+            attempts += 1
+
+    # spitters
+    if level_config.get("spitters", 0) > 0:
+        placed = 0
+        attempts = 0
+        while placed < level_config["spitters"] and attempts < 120:
+            i = random.randint(1, maze_rows-2)
+            j = random.randint(1, maze_cols-2)
+            if maze[i][j] == 0:
+                x, y = pos_for_tile(i, j)
+                if distance(x, y, 0, 0) > 160:
+                    base_hp = SPITTER_HP
+                    if night_mode:
+                        base_hp = int(base_hp * NIGHT_SPITTER_HP_MULT)
+
+                    spitters.append({
+                        'x': x, 'y': y, 'z': 20.0,
+                        'alive': True,
+                        'cooldown': random.uniform(0, 1.2),
+                        'health': base_hp,
+                        'wander_timer': 0.0,
+                        'wander_dir': random.uniform(0, 2 * math.pi)
+                    })
+                    placed += 1
+            attempts += 1
+
+    # keycard placement: any open cell
+    candidates = []
+    for i in range(1, maze_rows-1):
+        for j in range(1, maze_cols-1):
+            if maze[i][j] == 0:
+                candidates.append((i, j))
+
+    if candidates:
+        keycard_tile = random.choice(candidates)
+        kx, ky = pos_for_tile(keycard_tile[0], keycard_tile[1])
+        keycard_pos = [kx, ky, PLAYER_EYE_Z*0.5 + 8]
+    exit_i, exit_j = maze_rows-2, maze_cols-2
+    exit_pos[0], exit_pos[1] = pos_for_tile(exit_i, exit_j)
+
+    for _ in range(3):
+        i = random.randint(1, maze_rows-2)
+        j = random.randint(1, maze_rows-2)  # yes, rows here (kept same)
+        if maze[i][j] == 0:
+            x, y = pos_for_tile(i, j)
+            if random.random() < 0.5:
+                health_packs.append({'x': x, 'y': y, 'z': 5, 'collected': False})
+            else:
+                ammo_packs.append({'x': x, 'y': y, 'z': 5, 'collected': False})
+
+
+
+# UI text
+def draw_text(x, y, text, font=GLUT_BITMAP_HELVETICA_18):
+
+    glColor3f(1, 1, 1)
+
+    glMatrixMode(GL_PROJECTION)
+    glPushMatrix()
+    glLoadIdentity()
+    gluOrtho2D(0, screen_width, 0, screen_height)
+
+    glMatrixMode(GL_MODELVIEW)
+    glPushMatrix()
+    glLoadIdentity()
+
+    glRasterPos2f(x, y)
+    for ch in text:
+        glutBitmapCharacter(font, ord(ch))
+
+    glPopMatrix()
+    glMatrixMode(GL_PROJECTION)
+    glPopMatrix()
+    glMatrixMode(GL_MODELVIEW)
+
+
+
+# Rendering helpers (walls, floor, enemies, bullets, etc.)
+def draw_wall(x, y):
+    glPushMatrix()
+    glTranslatef(x, y, WALL_HEIGHT/2.0)
+
+    # cheap “flicker” look; avoids needing actual lighting
+    dark_factor = 0.3 + 0.1 * math.sin(frame_count * 0.05 + x * 0.01)
+    glColor3f(0.5 * dark_factor, 0.5 * dark_factor, 0.5 * dark_factor)
+
+    glScalef(1.0 * TILE/60.0, 1.0 * TILE/60.0, WALL_HEIGHT/60.0)
+    glutSolidCube(60)
+    glPopMatrix()
+
+
+def draw_floor():
+    glBegin(GL_QUADS)
+    for i in range(-maze_cols//2, maze_cols//2):
+        for j in range(-maze_rows//2, maze_rows//2):
+            x1 = i * TILE
+            y1 = j * TILE
+            x2 = x1 + TILE
+            y2 = y1 + TILE
+
+      
+            if not night_mode:
+                if (i + j) % 2 == 0:
+                    glColor3f(1.0, 1.0, 1.0)
+                else:
+                    glColor3f(0.68, 0.85, 0.9)
+            else:
+                if (i + j) % 2 == 0:
+                    glColor3f(0.08, 0.08, 0.10)
+                else:
+                    glColor3f(0.03, 0.03, 0.05)
+
+            glVertex3f(x1, y1, 0)
+            glVertex3f(x2, y1, 0)
+            glVertex3f(x2, y2, 0)
+            glVertex3f(x1, y2, 0)
+    glEnd()
+
+
+def draw_ceiling():
+    glBegin(GL_QUADS)
+    for i in range(-maze_cols//2, maze_cols//2):
+        for j in range(-maze_rows//2, maze_rows//2):
+            x1 = i * TILE
+            y1 = j * TILE
+            x2 = x1 + TILE
+            y2 = y1 + TILE
+
+            dark_factor = 0.3 + 0.1 * math.sin(frame_count * 0.05 + x1 * 0.01)
+            ceiling_color = 0.5 * dark_factor
+
+            if (i + j) % 2 == 0:
+                glColor3f(ceiling_color * 0.8, ceiling_color * 0.8, ceiling_color * 0.8)
+            else:
+                glColor3f(ceiling_color * 0.6, ceiling_color * 0.6, ceiling_color * 0.6)
+
+            glVertex3f(x1, y1, WALL_HEIGHT)
+            glVertex3f(x2, y1, WALL_HEIGHT)
+            glVertex3f(x2, y2, WALL_HEIGHT)
+            glVertex3f(x1, y2, WALL_HEIGHT)
+    glEnd()
+
+
+def draw_turret(t):
+    if not t['alive']:
+        return
+
+    glPushMatrix()
+    glTranslatef(t['x'], t['y'], t['z'])
+
+    glColor3f(0.3, 0.1, 0.1)
+    glScalef(0.6 * TILE/60.0, 0.6 * TILE/60.0, 0.4 * TILE/60.0)
+    glutSolidCube(60)
+    glPopMatrix()
+
+    # barrel aimed at player (purely visual)
+    dx = player_x - t['x']
+    dy = player_y - t['y']
+    angle = math.degrees(math.atan2(dx, dy))
+
+    glPushMatrix()
+    glTranslatef(t['x'], t['y'], t['z'] + 10)
+    glRotatef(angle, 0, 0, 1)
+    glRotatef(90, 1, 0, 0)
+    glColor3f(0.8, 0.1, 0.1)
+
+    quad = gluNewQuadric()
+    gluCylinder(quad, 8, 6, 36, 8, 2)
+    glPopMatrix()
+
+
+def draw_ghost(g):
+    if not g['alive']:
+        return
+
+    glPushMatrix()
+    glTranslatef(g['x'], g['y'], g['z'])
+
+    float_offset = math.sin(frame_count * 0.07) * 2
+    glTranslatef(0, 0, float_offset)
+
+    dx = player_x - g['x']
+    dy = player_y - g['y']
+    face_angle = math.degrees(math.atan2(dx, dy))
+
+    body_r, body_g, body_b = 0.5, 0.1, 0.1
+    accent_r, accent_g, accent_b = 0.7, 0.12, 0.12
+    eye_glow = 0.9 + 0.1 * math.sin(frame_count * 0.2)
+
+    glPushMatrix()
+    glColor3f(body_r, body_g, body_b)
+    glScalef(0.6, 0.45, 1.5)
+    glutSolidCube(40)
+    glPopMatrix()
+
+    glPushMatrix()
+    glTranslatef(0, 0, 34)
+    glRotatef(face_angle, 0, 0, 1)
+    glColor3f(accent_r, accent_g, accent_b)
+    glScalef(0.7, 0.7, 0.7)
+    glutSolidCube(26)
+    glPopMatrix()
+
+    glColor3f(eye_glow, 0.1 * eye_glow, 0.1 * eye_glow)
+    for ex in (-6, 6):
+        glPushMatrix()
+        glTranslatef(0, 0, 34)
+        glRotatef(face_angle, 0, 0, 1)
+        glTranslatef(ex, -6, 4)
+        glScalef(0.25, 0.25, 0.25)
+        glutSolidCube(12)
+        glPopMatrix()
+
+    glPopMatrix()
+
+
+def draw_crawler(c):
+    if not c['alive']:
+        return
+
+    glPushMatrix()
+    glTranslatef(c['x'], c['y'], c['z'])
+    bob = 0.8 * math.sin(frame_count * 0.18 + c['x'] * 0.01)
+    glTranslatef(0, 0, bob)
+
+    glColor3f(0.15, 0.75, 0.2)
+    glScalef(0.55, 0.35, 0.25)
+    glutSolidCube(60)
+    glPopMatrix()
+
+
+def draw_spitter(s):
+    if not s['alive']:
+        return
+
+    glPushMatrix()
+    glTranslatef(s['x'], s['y'], s['z'])
+    glow = 0.65 + 0.35 * math.sin(frame_count * 0.12)
+
+    glColor3f(0.5 * glow, 0.2 * glow, 0.8 * glow)
+    glScalef(0.42, 0.42, 0.55)
+    glutSolidCube(60)
+    glPopMatrix()
+
+
+def draw_bullet(b):
+    glPushMatrix()
+    glTranslatef(b['x'], b['y'], b['z'])
+
+    if b['owner'] == 'player':
+        glColor3f(1.0, 0.1, 0.1)
+    elif b['owner'] == 'spitter':
+        glColor3f(0.7, 0.25, 1.0)
+    else:
+        glColor3f(1.0, 0.2, 0.2)
+
+    gluSphere(gluNewQuadric(), BULLET_RADIUS, 8, 8)
+    glPopMatrix()
+
+
+def draw_keycard():
+    global keycard_pos
+    if keycard_collected:
+        return
+
+    glPushMatrix()
+    glTranslatef(keycard_pos[0], keycard_pos[1], keycard_pos[2])
+    glRotatef(keycard_angle, 0, 0, 1)
+
+    glow = 0.7 + 0.3 * math.sin(frame_count * 0.2)
+    glColor3f(1.0 * glow, 0.9 * glow, 0.1 * glow)
+
+    glScalef(0.5, 0.5, 0.2)
+    glutSolidCube(60)
+    glPopMatrix()
+
+
+def draw_exit_portal():
+    pulse = 0.5 + 0.5 * math.sin(frame_count * 0.15)
+
+    glPushMatrix()
+    glTranslatef(exit_pos[0], exit_pos[1], PLAYER_EYE_Z + 20)
+
+    glBegin(GL_QUADS)
+    glColor3f(0.1 * pulse, 0.6 * pulse, 1.0 * pulse)
+    glVertex3f(-TILE*1.2, 0, -TILE*1.2)
+    glVertex3f(TILE*1.2, 0, -TILE*1.2)
+    glVertex3f(TILE*1.2, 0, TILE*1.2)
+    glVertex3f(-TILE*1.2, 0, TILE*1.2)
+    glEnd()
+    glPopMatrix()
+
+
+def draw_power_up(x, y, z, power_type):
+    glPushMatrix()
+    glTranslatef(x, y, z)
+    glRotatef(frame_count * 2, 0, 0, 1)
+
+    if power_type == 'health':
+        glColor3f(1.0, 0.75, 0.8)
+
+        glPushMatrix()
+        glScalef(0.18, 0.6, 0.18)
+        glutSolidCube(60)
+        glPopMatrix()
+
+        glPushMatrix()
+        glScalef(0.6, 0.18, 0.18)
+        glutSolidCube(60)
+        glPopMatrix()
+    else:
+        glColor3f(1.0, 1.0, 1.0)
+        glScalef(0.3, 0.3, 0.3)
+        glutSolidCube(60)
+
+    glPopMatrix()
+
+
+#  PLAYER MODEL
+def draw_player_minecraft():
+    """
+    Blocky “minecraft-ish” player.
+    Only drawn in third-person mode (FPS mode camera is on the player anyway).
+    """
+    leg_h = 18.0
+    torso_h = 22.0
+    head_h = 16.0
+    body_w = 14.0
+    arm_w = 6.0
+    arm_h = 20.0
+
+    base_z = 0.0
+
+    glPushMatrix()
+    glTranslatef(player_x, player_y, base_z)
+
+    # face the yaw direction
+    glRotatef(yaw, 0, 0, 1)
+
+    # small bob
+    bob = 1.2 * math.sin(frame_count * 0.12)
+    glTranslatef(0, 0, bob)
+
+    # legs
+    glColor3f(0.1, 0.15, 0.8)
+    for sx in (-body_w * 0.25, body_w * 0.25):
+        glPushMatrix()
+        glTranslatef(sx, 0, leg_h * 0.5)
+        glScalef(body_w * 0.35, body_w * 0.28, leg_h)
+        glutSolidCube(1.0)
+        glPopMatrix()
+
+    # torso
+    glColor3f(0.1, 0.7, 0.9)
+    glPushMatrix()
+    glTranslatef(0, 0, leg_h + torso_h * 0.5)
+    glScalef(body_w, body_w * 0.55, torso_h)
+    glutSolidCube(1.0)
+    glPopMatrix()
+
+    # arms
+    glColor3f(0.9, 0.75, 0.55)
+    for sx in (-(body_w * 0.5 + arm_w * 0.5), (body_w * 0.5 + arm_w * 0.5)):
+        glPushMatrix()
+        glTranslatef(sx, 0, leg_h + torso_h * 0.72)
+        glScalef(arm_w, arm_w * 0.8, arm_h)
+        glutSolidCube(1.0)
+        glPopMatrix()
+
+    # head
+    glColor3f(0.9, 0.75, 0.55)
+    glPushMatrix()
+    glTranslatef(0, 0, leg_h + torso_h + head_h * 0.55)
+    glScalef(head_h, head_h, head_h)
+    glutSolidCube(1.0)
+    glPopMatrix()
+
+    # hair cap
+    glColor3f(0.2, 0.1, 0.05)
+    glPushMatrix()
+    glTranslatef(0, 0, leg_h + torso_h + head_h * 0.95)
+    glScalef(head_h * 1.02, head_h * 1.02, head_h * 0.25)
+    glutSolidCube(1.0)
+    glPopMatrix()
+
+    glPopMatrix()
+
+
+
+# Collision checks (player vs walls, bullets vs stuff, enemy vs player)
+
+
+def check_player_collision(newx, newy):
+    """
+    Circle-vs-AABB test in 2D (player is a cylinder-ish thing).
+    We clamp point to AABB and measure distance.
+    """
+    for (minx, maxx, miny, maxy, h) in walls_bbox:
+        nearest_x = clamp(newx, minx, maxx)
+        nearest_y = clamp(newy, miny, maxy)
+
+        dx = newx - nearest_x
+        dy = newy - nearest_y
+        if dx*dx + dy*dy < (PLAYER_RADIUS + 2)**2:
+            return True
+    return False
+
+
+def bullet_hits_wall(b):
+    # Bullet point-in-wall check (with z height cutoff).
+    for (minx, maxx, miny, maxy, h) in walls_bbox:
+        if (b['x'] >= minx and b['x'] <= maxx and
+            b['y'] >= miny and b['y'] <= maxy and
+            b['z'] <= h + 10):
+            return True
+    return False
+
+
+def bullet_hits_turret(b):
+    for t in turrets:
+        if not t['alive']:
+            continue
+        dx = b['x'] - t['x']
+        dy = b['y'] - t['y']
+        dz = b['z'] - t['z']
+        if dx*dx + dy*dy + dz*dz < (BULLET_RADIUS + 18)**2:
+            return t
+    return None
+
+
+def bullet_hits_ghost(b):
+    for g in ghosts:
+        if not g['alive']:
+            continue
+        dx = b['x'] - g['x']
+        dy = b['y'] - g['y']
+        dz = b['z'] - g['z']
+        if dx*dx + dy*dy + dz*dz < (BULLET_RADIUS + 20)**2:
+            return g
+    return None
+
+
+def bullet_hits_crawler(b):
+    for c in crawlers:
+        if not c['alive']:
+            continue
+        dx = b['x'] - c['x']
+        dy = b['y'] - c['y']
+        dz = b['z'] - c['z']
+        if dx*dx + dy*dy + dz*dz < (BULLET_RADIUS + 18)**2:
+            return c
+    return None
+
+
+def bullet_hits_spitter(b):
+    for s in spitters:
+        if not s['alive']:
+            continue
+        dx = b['x'] - s['x']
+        dy = b['y'] - s['y']
+        dz = b['z'] - s['z']
+        if dx*dx + dy*dy + dz*dz < (BULLET_RADIUS + 20)**2:
+            return s
+    return None
+
+
+def ghost_hits_player(g):
+    dx = g['x'] - player_x
+    dy = g['y'] - player_y
+    dz = g['z'] - player_z
+    return dx*dx + dy*dy + dz*dz < (GHOST_CONTACT_RADIUS + PLAYER_RADIUS)**2
+
+
+def crawler_hits_player(c):
+    dx = c['x'] - player_x
+    dy = c['y'] - player_y
+    dz = c['z'] - player_z
+    return dx*dx + dy*dy + dz*dz < (CRAWLER_CONTACT_RADIUS + PLAYER_RADIUS)**2
+
+
+
+# TPS CAMERA WALL FIX (KEY PART)
+
+
+def segment_aabb_hit_t(ox, oy, oz, dx, dy, dz, minx, maxx, miny, maxy, minz, maxz):
+    
+    tmin = 0.0
+    tmax = 1.0
+
+    # X slabs
+    if abs(dx) < 1e-9:
+        if ox < minx or ox > maxx:
+            return None
+    else:
+        tx1 = (minx - ox) / dx
+        tx2 = (maxx - ox) / dx
+        tmin = max(tmin, min(tx1, tx2))
+        tmax = min(tmax, max(tx1, tx2))
+        if tmin > tmax:
+            return None
+
+    # Y slabs
+    if abs(dy) < 1e-9:
+        if oy < miny or oy > maxy:
+            return None
+    else:
+        ty1 = (miny - oy) / dy
+        ty2 = (maxy - oy) / dy
+        tmin = max(tmin, min(ty1, ty2))
+        tmax = min(tmax, max(ty1, ty2))
+        if tmin > tmax:
+            return None
+
+    # Z slabs
+    if abs(dz) < 1e-9:
+        if oz < minz or oz > maxz:
+            return None
+    else:
+        tz1 = (minz - oz) / dz
+        tz2 = (maxz - oz) / dz
+        tmin = max(tmin, min(tz1, tz2))
+        tmax = min(tmax, max(tz1, tz2))
+        if tmin > tmax:
+            return None
+
+    if tmax < 0.0 or tmin > 1.0:
+        return None
+    return max(0.0, tmin)
+
+
+def adjust_tps_camera(desired_cam_x, desired_cam_y, desired_cam_z, target_x, target_y, target_z):
+   
+    ox, oy, oz = target_x, target_y, target_z
+    dx = desired_cam_x - ox
+    dy = desired_cam_y - oy
+    dz = desired_cam_z - oz
+
+    nearest_t = None
+    for (minx, maxx, miny, maxy, h) in walls_bbox:
+        hit_t = segment_aabb_hit_t(
+            ox, oy, oz,
+            dx, dy, dz,
+            minx, maxx,
+            miny, maxy,
+            0.0, h + 2.0  # walls occupy z from floor up to height
+        )
+        if hit_t is not None:
+            if nearest_t is None or hit_t < nearest_t:
+                nearest_t = hit_t
+
+    # No wall blocks the view => keep desired camera
+    if nearest_t is None:
+        return desired_cam_x, desired_cam_y, desired_cam_z
+
+    # Pull camera toward target, stopping slightly before the wall
+    seg_len = math.sqrt(dx*dx + dy*dy + dz*dz) + 1e-6
+    backoff = TPS_CAMERA_PADDING / seg_len
+    safe_t = max(TPS_MIN_CAMERA_T, nearest_t - backoff)
+
+    cam_x = ox + dx * safe_t
+    cam_y = oy + dy * safe_t
+    cam_z = oz + dz * safe_t
+    return cam_x, cam_y, cam_z
+
+
+# =============================================================================
+# Input handlers (GLUT callbacks)
+# =============================================================================
+
+def keyboardListener(key, x, y):
+    global player_health, ammo, game_won, game_over, keys_pressed
+    global third_person
+
+    key = key.lower()
+
+    # "dead screen" controls
+    if game_over or game_won:
+        if key == b'r':
+            reset_game()
+        elif key == b'\x1b':
+            import sys
+            sys.exit(0)
+        return
+
+    # movement keys tracked as pressed
+    if key in [b'w', b'a', b's', b'd']:
+        keys_pressed.add(key)
+
+    # toggle TPS/FPS
+    if key == b'f':
+        third_person = not third_person
+
+    # fire
+    if key == b'\r':
+        if ammo > 0:
+            ammo -= 1
+
+            rad_yaw = deg_to_rad(yaw)
+            rad_pitch = deg_to_rad(pitch)
+
+            # velocities are scaled by 60 to feel “frame-like” but still dt-based
+            vx = math.sin(rad_yaw) * BULLET_SPEED * 60 * math.cos(rad_pitch)
+            vy = math.cos(rad_yaw) * BULLET_SPEED * 60 * math.cos(rad_pitch)
+            vz = math.sin(rad_pitch) * BULLET_SPEED * 60
+
+            bullets.append({
+                'x': player_x, 'y': player_y, 'z': player_z - 2.0,
+                'vx': vx, 'vy': vy, 'vz': vz,
+                'owner': 'player', 'damage': 25
+            })
+
+
+    elif key == b'p':
+        reset_game()
+    elif key == b'\x1b':
+        import sys
+        sys.exit(0)
+
+
+def keyboardUpListener(key, x, y):
+    global keys_pressed
+    key = key.lower()
+    keys_pressed.discard(key)
+
+
+def specialKeyListener(key, x, y):
+    global special_keys_pressed
+    special_keys_pressed.add(key)
+
+
+def specialKeyUpListener(key, x, y):
+    global special_keys_pressed
+    special_keys_pressed.discard(key)
+
+
+def mouseListener(button, state, x, y):
+    # Mouse isn't used right now (kept for future free-look implementation)
+    return
+
+
+def mouseMotionListener(x, y):
+    # Same: no free-look with mouse in this build
+    return
+
+
+
+# Player movement (WASD)
+def handle_movement():
+    global player_x, player_y
+
+    if game_over or game_won:
+        return
+
+    move_speed = 120.0
+
+    # forward
+    if b'w' in keys_pressed:
+        rad = deg_to_rad(yaw)
+        dx = math.sin(rad) * move_speed * delta_time
+        dy = math.cos(rad) * move_speed * delta_time
+        nx = player_x + dx
+        ny = player_y + dy
+        if not check_player_collision(nx, ny):
+            player_x, player_y = nx, ny
+
+    # backward
+    if b's' in keys_pressed:
+        rad = deg_to_rad(yaw)
+        dx = math.sin(rad) * -move_speed * delta_time
+        dy = math.cos(rad) * -move_speed * delta_time
+        nx = player_x + dx
+        ny = player_y + dy
+        if not check_player_collision(nx, ny):
+            player_x, player_y = nx, ny
+
+    # strafe left
+    if b'a' in keys_pressed:
+        rad = deg_to_rad(yaw - 90)
+        dx = math.sin(rad) * move_speed * delta_time
+        dy = math.cos(rad) * move_speed * delta_time
+        nx = player_x + dx
+        ny = player_y + dy
+        if not check_player_collision(nx, ny):
+            player_x, player_y = nx, ny
+
+    # strafe right
+    if b'd' in keys_pressed:
+        rad = deg_to_rad(yaw + 90)
+        dx = math.sin(rad) * move_speed * delta_time
+        dy = math.cos(rad) * move_speed * delta_time
+        nx = player_x + dx
+        ny = player_y + dy
+        if not check_player_collision(nx, ny):
+            player_x, player_y = nx, ny
+
+
+
+# Camera setup (FPS or TPS)
+def setupCamera():
+   
+    glMatrixMode(GL_PROJECTION)
+    glLoadIdentity()
+    gluPerspective(90, screen_width/float(screen_height), 0.1, 1500)
+
+    glMatrixMode(GL_MODELVIEW)
+    glLoadIdentity()
+
+    rad_yaw = deg_to_rad(yaw)
+    rad_pitch = deg_to_rad(pitch)
+
+    # forward vector based on yaw/pitch
+    fx = math.sin(rad_yaw) * math.cos(rad_pitch)
+    fy = math.cos(rad_yaw) * math.cos(rad_pitch)
+    fz = math.sin(rad_pitch)
+
+    if not third_person:
+        # FPS camera at eye
+        cx = player_x + fx * 100.0
+        cy = player_y + fy * 100.0
+        cz = player_z + fz * 100.0
+        gluLookAt(player_x, player_y, player_z, cx, cy, cz, 0, 0, 1)
+
+    else:
+        # TPS desired camera (behind + above + slight shoulder)
+        bx = -math.sin(rad_yaw)
+        by = -math.cos(rad_yaw)
+
+        # shoulder vector 
+        sx = math.sin(rad_yaw + math.pi/2.0) * TPS_SHOULDER_OFFSET
+        sy = math.cos(rad_yaw + math.pi/2.0) * TPS_SHOULDER_OFFSET
+
+        desired_cam_x = player_x + bx * TPS_CAMERA_DIST + sx
+        desired_cam_y = player_y + by * TPS_CAMERA_DIST + sy
+        desired_cam_z = TPS_CAMERA_HEIGHT
+
+        # lightly in front of player and up (keeps aim direction readable)
+        target_x = player_x + fx * 25.0
+        target_y = player_y + fy * 25.0
+        target_z = 52.0 + fz * 10.0
+
+        # walls, pushing camera forward
+        cam_x, cam_y, cam_z = adjust_tps_camera(
+            desired_cam_x, desired_cam_y, desired_cam_z,
+            target_x, target_y, target_z
+        )
+
+        gluLookAt(cam_x, cam_y, cam_z, target_x, target_y, target_z, 0, 0, 1)
+
+    gl_depth(True)
+
+
+# Main update loop (GLUT idle)
+def idle():
+   
+    global bullets, frame_count, keycard_angle, player_health, has_keycard, game_won, game_over
+    global score, ammo, keycard_collected, current_level, delta_time, last_time, yaw, pitch, special_keys_pressed
+    global night_mode, next_mode_switch_time
+    global crawlers, spitters
+    global yaw_velocity, pitch_velocity
+    global game_time
+
+    current_time = time.time()
+    delta_time = current_time - last_time
+    last_time = current_time
+
+    game_time += delta_time
+    delta_time = min(delta_time, 0.1)  # clamp so lag spikes don't teleport stuff
+
+    if game_over or game_won:
+        return
+
+    # day/night flip (rebuild enemies/objects with new HP scaling)
+    if game_time >= next_mode_switch_time:
+        night_mode = not night_mode
+        build_world()
+        schedule_next_mode_switch()
+
+    handle_movement()
+
+    #camera look (arrow keys -> smoothed velocity)
+    accel_yaw = 0.0
+    accel_pitch = 0.0
+    if GLUT_KEY_LEFT in special_keys_pressed:
+        accel_yaw -= LOOK_ACCEL
+    if GLUT_KEY_RIGHT in special_keys_pressed:
+        accel_yaw += LOOK_ACCEL
+    if GLUT_KEY_UP in special_keys_pressed:
+        accel_pitch += LOOK_ACCEL
+    if GLUT_KEY_DOWN in special_keys_pressed:
+        accel_pitch -= LOOK_ACCEL
+
+    yaw_velocity += accel_yaw * delta_time
+    pitch_velocity += accel_pitch * delta_time
+
+    damping_factor = max(0.0, 1.0 - LOOK_DAMPING * delta_time)
+    yaw_velocity *= damping_factor
+    pitch_velocity *= damping_factor
+
+    yaw_velocity = clamp(yaw_velocity, -LOOK_MAX_SPEED, LOOK_MAX_SPEED)
+    pitch_velocity = clamp(pitch_velocity, -LOOK_MAX_SPEED, LOOK_MAX_SPEED)
+
+    yaw += yaw_velocity * delta_time
+    pitch += pitch_velocity * delta_time
+    pitch = clamp(pitch, -89.0, 89.0)
+    yaw = yaw % 360.0
+
+    #bullets update
+    new_bullets = []
+    for b in bullets:
+        b['x'] += b['vx'] * delta_time
+        b['y'] += b['vy'] * delta_time
+        b['z'] += b['vz'] * delta_time
+
+        # delete bullets out of bounds
+        if abs(b['x']) > maze_cols * TILE or abs(b['y']) > maze_rows * TILE or b['z'] < -50 or b['z'] > 800:
+            continue
+        if bullet_hits_wall(b):
+            continue
+
+        #player bullet hits enemies
+        if b['owner'] == 'player':
+            t = bullet_hits_turret(b)
+            if t:
+                t['health'] -= b['damage']
+                if t['health'] <= 0:
+                    t['alive'] = False
+                    score += 100
+                    spawn = random_open_position(min_distance_from_player=200)
+                    if spawn:
+                        nx, ny = spawn
+                        base_hp = 50
+                        if night_mode:
+                            base_hp = int(base_hp * NIGHT_TURRET_HP_MULT)
+                        t.update({'x': nx, 'y': ny, 'z': WALL_HEIGHT/2.0, 'alive': True,
+                                  'health': base_hp, 'cooldown': random.uniform(0, 0.67)})
+                continue
+
+            g = bullet_hits_ghost(b)
+            if g:
+                g['health'] -= b['damage']
+                if g['health'] <= 0:
+                    g['alive'] = False
+                    score += 150
+                    spawn = random_open_position(min_distance_from_player=220)
+                    if spawn:
+                        nx, ny = spawn
+                        base_hp = 30
+                        if night_mode:
+                            base_hp = int(base_hp * NIGHT_GHOST_HP_MULT)
+                        g.update({
+                            'x': nx, 'y': ny, 'z': PLAYER_EYE_Z * 0.7,
+                            'alive': True, 'target_x': nx, 'target_y': ny,
+                            'last_attack': 0.0, 'health': base_hp,
+                            'spawn_x': nx, 'spawn_y': ny,
+                            'patrol_target_x': nx, 'patrol_target_y': ny,
+                            'patrol_timer': 0.0,
+                            'patrol_direction': random.uniform(0, 2 * math.pi)
+                        })
+                continue
+
+            c = bullet_hits_crawler(b)
+            if c:
+                c['health'] -= b['damage']
+                if c['health'] <= 0:
+                    c['alive'] = False
+                    score += 80
+                    spawn = random_open_position(min_distance_from_player=200)
+                    if spawn:
+                        nx, ny = spawn
+                        base_hp = CRAWLER_HP
+                        if night_mode:
+                            base_hp = int(base_hp * NIGHT_CRAWLER_HP_MULT)
+                        c.update({'x': nx, 'y': ny, 'z': 10.0, 'alive': True,
+                                  'health': base_hp, 'last_attack': 0.0})
+                continue
+
+            s = bullet_hits_spitter(b)
+            if s:
+                s['health'] -= b['damage']
+                if s['health'] <= 0:
+                    s['alive'] = False
+                    score += 120
+                    spawn = random_open_position(min_distance_from_player=220)
+                    if spawn:
+                        nx, ny = spawn
+                        base_hp = SPITTER_HP
+                        if night_mode:
+                            base_hp = int(base_hp * NIGHT_SPITTER_HP_MULT)
+                        s.update({
+                            'x': nx, 'y': ny, 'z': 20.0, 'alive': True,
+                            'health': base_hp,
+                            'cooldown': random.uniform(0, 1.2),
+                            'wander_timer': 0.0,
+                            'wander_dir': random.uniform(0, 2 * math.pi)
+                        })
+                continue
+
+        # enemy bullet hits player
+        if b['owner'] in ['turret', 'spitter']:
+            dx = b['x'] - player_x
+            dy = b['y'] - player_y
+            dz = b['z'] - player_z
+            if dx*dx + dy*dy + dz*dz < (BULLET_RADIUS + PLAYER_RADIUS)**2:
+                player_health -= b.get('damage', 10)
+                if player_health <= 0:
+                    game_over = True
+                continue
+
+        new_bullets.append(b)
+
+    bullets = new_bullets
+
+    #turrets fire
+    for t in turrets:
+        if not t['alive']:
+            continue
+        t['cooldown'] = max(0, t['cooldown'] - delta_time * 60)
+
+        dx = player_x - t['x']
+        dy = player_y - t['y']
+        dist = math.sqrt(dx*dx + dy*dy)
+
+        if dist <= TURRET_RANGE and t['cooldown'] == 0:
+            dz = (player_z - t['z'])
+            nx = dx / (dist + 1e-6)
+            ny = dy / (dist + 1e-6)
+            nd = math.sqrt(nx*nx + ny*ny + (dz/(dist + 1e-6))**2)
+
+            vx = nx / nd * TURRET_BULLET_SPEED * 60
+            vy = ny / nd * TURRET_BULLET_SPEED * 60
+            vz = dz / (dist+1e-6) * TURRET_BULLET_SPEED * 60
+
+            bullets.append({
+                'x': t['x'], 'y': t['y'], 'z': t['z'] + 10,
+                'vx': vx, 'vy': vy, 'vz': vz, 'owner': 'turret', 'damage': 10
+            })
+            t['cooldown'] = TURRET_COOLDOWN / 60.0
+
+    # ghosts 
+    for g in ghosts:
+        if not g['alive']:
+            continue
+        dx = player_x - g['x']
+        dy = player_y - g['y']
+        dist = math.sqrt(dx*dx + dy*dy)
+
+        if dist <= GHOST_DETECTION_RANGE:
+            if dist > 0:
+                g['x'] += (dx / dist) * GHOST_CHASE_SPEED * delta_time
+                g['y'] += (dy / dist) * GHOST_CHASE_SPEED * delta_time
+                if check_player_collision(g['x'], g['y']):
+                    g['x'] -= (dx / dist) * GHOST_CHASE_SPEED * delta_time * 2
+                    g['y'] -= (dy / dist) * GHOST_CHASE_SPEED * delta_time * 2
+        else:
+            g['patrol_timer'] += delta_time
+            spawn_dist = math.sqrt((g['x'] - g['spawn_x'])**2 + (g['y'] - g['spawn_y'])**2)
+            if g['patrol_timer'] >= GHOST_PATROL_TIME or spawn_dist > GHOST_PATROL_RANGE:
+                g['patrol_direction'] = random.uniform(0, 2 * math.pi)
+                g['patrol_timer'] = 0.0
+                if spawn_dist > GHOST_PATROL_RANGE:
+                    spawn_dx = g['spawn_x'] - g['x']
+                    spawn_dy = g['spawn_y'] - g['y']
+                    spawn_dist_normalized = math.sqrt(spawn_dx**2 + spawn_dy**2)
+                    if spawn_dist_normalized > 0:
+                        g['patrol_direction'] = math.atan2(spawn_dx, spawn_dy)
+
+            patrol_dx = math.sin(g['patrol_direction']) * GHOST_PATROL_SPEED * delta_time
+            patrol_dy = math.cos(g['patrol_direction']) * GHOST_PATROL_SPEED * delta_time
+
+            nx = g['x'] + patrol_dx
+            ny = g['y'] + patrol_dy
+
+            if check_player_collision(nx, ny):
+                g['patrol_direction'] += math.pi
+                g['patrol_timer'] = 0.0
+            else:
+                g['x'] = nx
+                g['y'] = ny
+
+        if ghost_hits_player(g) and game_time - g['last_attack'] > GHOST_ATTACK_COOLDOWN / 60.0:
+            player_health -= GHOST_DAMAGE
+            g['last_attack'] = game_time
+            if player_health <= 0:
+                game_over = True
+
+    # crawlers 
+    for c in crawlers:
+        if not c['alive']:
+            continue
+        dx = player_x - c['x']
+        dy = player_y - c['y']
+        dist = math.sqrt(dx*dx + dy*dy)
+
+        if dist <= CRAWLER_DETECTION_RANGE and dist > 0:
+            c['x'] += (dx / dist) * CRAWLER_CHASE_SPEED * delta_time
+            c['y'] += (dy / dist) * CRAWLER_CHASE_SPEED * delta_time
+            if check_player_collision(c['x'], c['y']):
+                c['x'] -= (dx / dist) * CRAWLER_CHASE_SPEED * delta_time * 2
+                c['y'] -= (dy / dist) * CRAWLER_CHASE_SPEED * delta_time * 2
+
+        if crawler_hits_player(c) and game_time - c['last_attack'] > CRAWLER_ATTACK_COOLDOWN / 60.0:
+            player_health -= CRAWLER_DAMAGE
+            c['last_attack'] = game_time
+            if player_health <= 0:
+                game_over = True
+
+    #spitters 
+    for s in spitters:
+        if not s['alive']:
+            continue
+
+        s['wander_timer'] += delta_time
+        if s['wander_timer'] >= SPITTER_WANDER_TIME:
+            s['wander_timer'] = 0.0
+            s['wander_dir'] = random.uniform(0, 2 * math.pi)
+
+        step_dx = math.sin(s['wander_dir']) * SPITTER_WANDER_SPEED * delta_time
+        step_dy = math.cos(s['wander_dir']) * SPITTER_WANDER_SPEED * delta_time
+        nx = s['x'] + step_dx
+        ny = s['y'] + step_dy
+        if check_player_collision(nx, ny):
+            s['wander_dir'] += math.pi
+            s['wander_timer'] = 0.0
+        else:
+            s['x'] = nx
+            s['y'] = ny
+
+        s['cooldown'] = max(0, s['cooldown'] - delta_time * 60)
+        dx = player_x - s['x']
+        dy = player_y - s['y']
+        dist = math.sqrt(dx*dx + dy*dy)
+
+        if dist <= SPITTER_RANGE and s['cooldown'] == 0:
+            dz = (player_z - s['z'])
+            nx = dx / (dist + 1e-6)
+            ny = dy / (dist + 1e-6)
+
+            vx = nx * SPITTER_BULLET_SPEED * 60
+            vy = ny * SPITTER_BULLET_SPEED * 60
+            vz = (dz / (dist + 1e-6)) * SPITTER_BULLET_SPEED * 60
+
+            bullets.append({
+                'x': s['x'], 'y': s['y'], 'z': s['z'] + 8,
+                'vx': vx, 'vy': vy, 'vz': vz,
+                'owner': 'spitter', 'damage': SPITTER_DAMAGE
+            })
+            s['cooldown'] = SPITTER_COOLDOWN / 60.0
+
+    # keycard spin + pickup 
+    keycard_angle += 60.0 * delta_time
+    global keycard_pos
+    if not keycard_collected:
+        dx = player_x - keycard_pos[0]
+        dy = player_y - keycard_pos[1]
+        dz = player_z - keycard_pos[2]
+        if dx*dx + dy*dy + dz*dz < (PLAYER_RADIUS+18)**2:
+            global has_keycard
+            keycard_collected = True
+            has_keycard = True
+            score += 200
+
+    # pickups
+    for pack in health_packs:
+        if not pack['collected']:
+            dx = player_x - pack['x']
+            dy = player_y - pack['y']
+            if dx*dx + dy*dy < (PLAYER_RADIUS+15)**2:
+                pack['collected'] = True
+                player_health = min(player_max_health, player_health + 30)
+                score += 50
+
+    for pack in ammo_packs:
+        if not pack['collected']:
+            dx = player_x - pack['x']
+            dy = player_y - pack['y']
+            if dx*dx + dy*dy < (PLAYER_RADIUS+15)**2:
+                pack['collected'] = True
+                ammo = min(max_ammo, ammo + 15)
+                score += 25
+
+    # exit / level progression 
+    if has_keycard and not game_won:
+        dx = player_x - exit_pos[0]
+        dy = player_y - exit_pos[1]
+        if dx*dx + dy*dy < (TILE)**2:
+            global current_level
+            if current_level < 3:
+                current_level += 1
+                next_level()
+            else:
+                game_won = True
+                score += 500
+
+    frame_count += 1
+    glutPostRedisplay()
+
+
+
+# Level reset/progression
+def next_level():
+    global player_x, player_y, player_z, has_keycard, keycard_collected
+    global bullets, player_health, ammo
+
+    player_x = 0.0
+    player_y = 0.0
+    player_z = PLAYER_EYE_Z
+    player_health = player_max_health
+    ammo = max_ammo
+    has_keycard = False
+    keycard_collected = False
+    bullets = []
+
+    level_config = LEVELS[current_level]
+    generate_maze(level_config["rows"], level_config["cols"], level_config["maze_complexity"])
+    build_world()
+
+
+
+# Scene rendering (draw everything)
+def draw_shapes():
+    draw_floor()
+    draw_ceiling()
+
+    for (minx, maxx, miny, maxy, h) in walls_bbox:
+        draw_wall((minx + maxx)/2.0, (miny + maxy)/2.0)
+
+    # show player only in TPS
+    if third_person:
+        draw_player_minecraft()
+
+    for t in turrets:
+        draw_turret(t)
+    for g in ghosts:
+        draw_ghost(g)
+    for c in crawlers:
+        draw_crawler(c)
+    for s in spitters:
+        draw_spitter(s)
+
+    for b in bullets:
+        draw_bullet(b)
+
+    draw_keycard()
+    draw_exit_portal()
+
+    for pack in health_packs:
+        if not pack['collected']:
+            draw_power_up(pack['x'], pack['y'], pack['z'], 'health')
+    for pack in ammo_packs:
+        if not pack['collected']:
+            draw_power_up(pack['x'], pack['y'], pack['z'], 'ammo')
+
+
+def showScreen():
+   
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+    glLoadIdentity()
+    glViewport(0, 0, screen_width, screen_height)
+
+    gl_depth(True)
+    setupCamera()
+
+    draw_shapes()
+
+    # HUD text
+    draw_text(10, screen_height - 30, f"Level: {current_level}")
+    draw_text(10, screen_height - 60, f"Health: {player_health}/{player_max_health}")
+    draw_text(10, screen_height - 90, f"Ammo: {ammo}/{max_ammo}")
+    draw_text(10, screen_height - 120, f"Score: {score}")
+    draw_text(10, screen_height - 150, f"Keycard: {'YES' if has_keycard else 'NO'}")
+    draw_text(10, screen_height - 180, f"Mode: {'NIGHT' if night_mode else 'DAY'}")
+    draw_text(10, screen_height - 210, f"View: {'3RD PERSON (F)' if third_person else '1ST PERSON (F)'}")
+
+    if game_won:
+        draw_text(screen_width//2 - 200, screen_height//2, "YOU WIN! Press R to restart.")
+    elif game_over:
+        draw_text(screen_width//2 - 200, screen_height//2, "YOU DIED! Press R to restart.")
+
+    glutSwapBuffers()
+
+
+
+# Full reset
+def reset_game():
+    global current_level, player_x, player_y, player_z, player_health, ammo
+    global has_keycard, game_won, game_over, yaw, pitch, bullets, score, keycard_collected
+    global night_mode, game_time, next_mode_switch_time, last_time
+    global third_person
+
+    current_level = 1
+
+    player_x = 0.0
+    player_y = 0.0
+    player_z = PLAYER_EYE_Z
+    player_health = player_max_health
+    ammo = max_ammo
+
+    has_keycard = False
+    game_won = False
+    game_over = False
+
+    yaw = 0.0
+    pitch = 0.0
+
+    bullets = []
+    score = 0
+    keycard_collected = False
+
+    night_mode = False
+    game_time = 0.0
+    last_time = time.time()
+    next_mode_switch_time = 0.0
+
+    third_person = False
+
+    level_config = LEVELS[current_level]
+    generate_maze(level_config["rows"], level_config["cols"], level_config["maze_complexity"])
+    build_world()
+    schedule_next_mode_switch()
+
+
+
+# Program entry
+def main():
+    glutInit()
+    glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH)
+
+    global screen_width, screen_height
+    screen_width = 1920
+    screen_height = 1080
+
+    glutInitWindowSize(screen_width, screen_height)
+    glutInitWindowPosition(0, 0)
+    glutCreateWindow(b"Horror Maze - Escape the Darkness")
+
+    glutDisplayFunc(showScreen)
+    glutKeyboardFunc(keyboardListener)
+    glutKeyboardUpFunc(keyboardUpListener)
+    glutSpecialFunc(specialKeyListener)
+    glutSpecialUpFunc(specialKeyUpListener)
+    glutMouseFunc(mouseListener)
+    glutIdleFunc(idle)
+
+    reset_game()
+    glutMainLoop()
+
+
+if __name__ == "__main__":
+    main()
